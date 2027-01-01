@@ -82,7 +82,7 @@ class PrivateBuildChecks(unittest.TestCase):
                     self.assertFalse((output/"redacted-manifest.json").exists())
 
     def test_board_selection_reaches_cmake_and_manifest(self):
-        for arguments,board,platform in [([],"pico_w","rp2040"),(["--board","pico2_w"],"pico2_w","rp2350-arm-s"),(["--usb-output","xinput","--xinput-right-stick","external"],"pico_w","rp2040"),(["--usb-output","xac","--trigger-output","mcp4251"],"pico_w","rp2040"),(["--chair-relay-address","192.0.2.20"],"pico_w","rp2040")]:
+        for arguments,board,platform in [(["--app-discovery","--chair-mac","02:33:11:99:AA:01"],"pico_w","rp2040"),(["--app-discovery"],"pico_w","rp2040"),(["--chair-mac","02:33:11:99:AA:01"],"pico_w","rp2040"),([],"pico_w","rp2040"),(["--board","pico2_w"],"pico2_w","rp2350-arm-s"),(["--usb-output","xinput","--xinput-right-stick","external"],"pico_w","rp2040"),(["--usb-output","xac","--trigger-output","mcp4251"],"pico_w","rp2040"),(["--chair-relay-address","192.0.2.20"],"pico_w","rp2040")]:
             with tempfile.TemporaryDirectory() as directory:
                 root=Path(directory);country=root/"sdk/lib/cyw43-driver/src/cyw43_country.h"
                 country.parent.mkdir(parents=True);country.write_text("#define CYW43_COUNTRY_USA CYW43_COUNTRY('U','S',0)")
@@ -103,7 +103,14 @@ class PrivateBuildChecks(unittest.TestCase):
                 self.assertEqual(result["configuration"]["xinput_right_stick"], "external" if "external" in arguments else "phone")
                 self.assertIn("-DSC_USB_XINPUT="+("ON" if "xinput" in arguments else "OFF"),commands[0])
                 self.assertIn("-DSC_XINPUT_EXTERNAL_RS="+("ON" if "external" in arguments else "OFF"),commands[0])
-                relay = "--chair-relay-address" in arguments
+                app = "--app-discovery" in arguments
+                self.assertIn("-DSC_APP_DISCOVERY="+("ON" if app else "OFF"),commands[0])
+                self.assertEqual(result["configuration"]["app_discovery"],app)
+                auto = "--chair-mac" in arguments
+                relay = "--chair-relay-address" in arguments or auto
+                self.assertIn("-DSC_CHAIR_DISCOVERY="+("ON" if auto else "OFF"),commands[0])
+                self.assertEqual(result["configuration"]["chair_discovery"],auto)
+                self.assertNotIn("02:33:11:99:AA:01",json.dumps(result))
                 self.assertIn("-DSC_CHAIR_RELAY="+("ON" if relay else "OFF"),commands[0])
                 self.assertEqual(result["configuration"]["chair_relay"],relay)
                 self.assertEqual(result["configuration"]["chair_relay_port"],42737 if relay else None)
@@ -116,6 +123,13 @@ class PrivateBuildChecks(unittest.TestCase):
             for value in ["hostname.local","0.0.0.0","127.0.0.1","255.255.255.255","224.0.0.1","::1","192.0.2.20\n#error"]:
                 self.assertRaises(build.BuildError,build.main,["--chair-relay-address",value])
             self.assertRaises(build.BuildError,build.main,["--usb-output","xinput","--chair-relay-address","192.0.2.20"])
+
+    def test_discovery_mac_rejections(self):
+        with patch.object(build,"check_dependencies",side_effect=AssertionError("must not run")):
+            for value in ["", "ZZ:01:02:03:04:05","00:00:00:00:00:00","01:02:03:04:05:06","02:00:00:00:00:00x"]:
+                self.assertRaises(build.BuildError,build.main,["--chair-mac",value])
+            self.assertRaises(build.BuildError,build.main,["--usb-output","xinput","--chair-mac","02:01:02:03:04:05"])
+        self.assertIn("SC_CHAIR_MAC {2,1,2,3,4,5}",build.header(self.config(),None,"02:01:02:03:04:05"))
 
     def test_chair_relay_header_additive_and_escaped(self):
         plain=build.header(self.config()); relay=build.header(self.config(),"192.0.2.20")

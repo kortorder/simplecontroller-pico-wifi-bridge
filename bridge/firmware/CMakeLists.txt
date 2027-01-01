@@ -20,6 +20,11 @@ set(SC_USB_POWER_MA 500 CACHE STRING "Advertised USB budget; physical supply/cur
 option(SC_USB_XINPUT "Use XInput USB for a Cronus Zen bench; XAC HID remains the default" OFF)
 option(SC_XINPUT_EXTERNAL_RS "Keep phone right-stick axes neutral for an external chair right stick" OFF)
 option(SC_CHAIR_RELAY "Relay phone right-stick state to the configured Wi-Fi chair Pico" OFF)
+option(SC_APP_DISCOVERY "Announce this bridge as a Bonjour _scx2._udp service" OFF)
+option(SC_CHAIR_DISCOVERY "Discover the configured chair station MAC after DHCP changes" OFF)
+if(SC_CHAIR_DISCOVERY AND NOT SC_CHAIR_RELAY)
+  message(FATAL_ERROR "Chair discovery requires the XAC chair relay.")
+endif()
 if(SC_CHAIR_RELAY AND SC_USB_XINPUT)
   message(FATAL_ERROR "The chair relay is an optional XAC route; it cannot be combined with XInput.")
 endif()
@@ -41,7 +46,7 @@ if(SC_USB_XINPUT)
   target_sources(simplecontroller_bridge PRIVATE xinput_device.cpp)
 endif()
 target_compile_definitions(simplecontroller_bridge PRIVATE SC_USB_XINPUT=$<BOOL:${SC_USB_XINPUT}> SC_XINPUT_EXTERNAL_RS=$<BOOL:${SC_XINPUT_EXTERNAL_RS}>)
-target_compile_definitions(simplecontroller_bridge PRIVATE SC_CHAIR_RELAY=$<BOOL:${SC_CHAIR_RELAY}>)
+target_compile_definitions(simplecontroller_bridge PRIVATE SC_CHAIR_RELAY=$<BOOL:${SC_CHAIR_RELAY}> SC_CHAIR_DISCOVERY=$<BOOL:${SC_CHAIR_DISCOVERY}>)
 target_include_directories(simplecontroller_bridge PRIVATE . ../include "${CMAKE_CURRENT_BINARY_DIR}/private-config")
 # TinyUSB's C-compatible headers intentionally use GNU extensions. Keep strict
 # warnings on our C++17 sources without diagnosing upstream headers as ours.
@@ -50,8 +55,29 @@ target_compile_definitions(simplecontroller_bridge PRIVATE SC_USB_VID=${SC_USB_V
 target_compile_definitions(simplecontroller_bridge PRIVATE SC_TRIGGER_MCP4251=$<BOOL:${SC_TRIGGER_MCP4251}>)
 target_compile_options(simplecontroller_bridge PRIVATE $<$<COMPILE_LANGUAGE:CXX>:-Wall;-Wextra;-Wpedantic;-Werror>)
 target_link_libraries(simplecontroller_bridge PRIVATE pico_stdlib pico_rand hardware_watchdog hardware_spi pico_cyw43_arch_lwip_poll tinyusb_device)
+if(SC_APP_DISCOVERY)
+  if(NOT PICO_SDK_VERSION_STRING STREQUAL "2.3.1")
+    message(FATAL_ERROR "The mDNS lifecycle adapter requires the pinned Pico SDK 2.3.1.")
+  endif()
+  # app_discovery.c includes the SDK responder so it can cancel queued work
+  # on USB suspend. Do not link another copy via pico_lwip_mdns.
+  target_sources(simplecontroller_bridge PRIVATE app_discovery.c
+    "${PICO_LWIP_PATH}/src/apps/mdns/mdns_out.c"
+    "${PICO_LWIP_PATH}/src/apps/mdns/mdns_domain.c")
+  set_source_files_properties(app_discovery.c PROPERTIES INCLUDE_DIRECTORIES "${PICO_LWIP_PATH}/src")
+  target_compile_definitions(simplecontroller_bridge PRIVATE SC_APP_DISCOVERY=1 PICO_STACK_SIZE=8192)
+  # One CPU core only. Reserve both adjacent 4 KiB scratch banks for mDNS
+  # call depth and fail the link if core 1 or scratch objects are ever added.
+  if(PICO_BOARD STREQUAL "pico_w")
+    set(sc_stack_origin 0x20040000)
+  else()
+    set(sc_stack_origin 0x20080000)
+  endif()
+  target_link_options(simplecontroller_bridge PRIVATE "LINKER:--defsym=SCRATCH_X_LENGTH=0"
+    "LINKER:--defsym=SCRATCH_Y_ORIGIN=${sc_stack_origin}" "LINKER:--defsym=SCRATCH_Y_LENGTH=8192")
+endif()
 pico_enable_stdio_usb(simplecontroller_bridge 0)
 pico_enable_stdio_uart(simplecontroller_bridge 0)
 pico_set_program_name(simplecontroller_bridge "SimpleController SCX2 bridge")
-pico_set_program_version(simplecontroller_bridge "0.24.0")
+pico_set_program_version(simplecontroller_bridge "0.25.1")
 pico_add_extra_outputs(simplecontroller_bridge)

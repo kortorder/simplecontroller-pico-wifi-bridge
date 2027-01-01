@@ -9,6 +9,10 @@
 #include "lwip/pbuf.h"
 #include "bridge_config.h"
 #include "listener_retry.hpp"
+#if SC_APP_DISCOVERY
+#include "app_discovery.h"
+#include "lwip/netif.h"
+#endif
 #include <algorithm>
 #include <cstring>
 #include <optional>
@@ -21,8 +25,15 @@
 #ifndef SC_CHAIR_RELAY
 #define SC_CHAIR_RELAY 0
 #endif
+#ifndef SC_CHAIR_DISCOVERY
+#define SC_CHAIR_DISCOVERY 0
+#endif
 #if SC_CHAIR_RELAY
 #include "chair_relay_client.hpp"
+#if SC_CHAIR_DISCOVERY
+#include "chair_finder.hpp"
+#include "lwip/netif.h"
+#endif
 #endif
 #if SC_USB_XINPUT
 #include "xinput_report.hpp"
@@ -88,17 +99,69 @@ void send_on(udp_pcb* socket,const scx2::Packet& packet, const ip_addr_t* addres
 }
 void send(const scx2::Packet& packet, const ip_addr_t* address, std::uint16_t port) { send_on(listener,packet,address,port); }
 #if SC_CHAIR_RELAY
-void sync_chair_source() {
-    if(chair_relay && receiver) chair_relay->source(receiver->armed() ? receiver->completed_output() : scx2::State{},
-        receiver->armed(),upstream_generation,now());
+#if SC_CHAIR_DISCOVERY
+// All address values outside lwIP use host byte order. Keep discovery and
+// the SCX2 session separate: a probe can neither arm nor drive a stick.
+scx2::discovery::Finder finder{scx2::discovery::Mac SC_CHAIR_MAC};
+struct Route {
+    std::uint32_t local=0, mask=0, hint=0;
+    std::uint64_t bound_at=0, generation=0, recheck_until=0;
+    bool bound=false, live=false, centered=false;
+} route;
+std::uint32_t local_address() {
+    const auto* sta=&cyw43_state.netif[CYW43_ITF_STA];
+    return netif_is_up(sta) && netif_is_link_up(sta) ? lwip_ntohl(ip4_addr_get_u32(netif_ip4_addr(sta))) : 0;
+}
+std::uint32_t local_mask() {
+    return lwip_ntohl(ip4_addr_get_u32(netif_ip4_netmask(&cyw43_state.netif[CYW43_ITF_STA])));
+}
+bool same_network() { return route.local==local_address() && route.mask==local_mask(); }
+void send_probe(const scx2::discovery::Finder::Probe& probe) {
+    ip_addr_t address{};
+    ip_addr_set_ip4_u32(&address,lwip_htonl(probe.destination));
+    auto* buffer=pbuf_alloc(PBUF_TRANSPORT,probe.bytes.size(),PBUF_RAM);
+    if (!buffer) return;
+    if (pbuf_take(buffer,probe.bytes.data(),probe.bytes.size())==ERR_OK)
+        (void)udp_sendto(chair_socket,buffer,&address,chair_port);
+    pbuf_free(buffer);
+}
+#endif
+void sync_chair_source(bool fresh_completion=false) {
+    if (!chair_relay || !receiver) return;
+    auto state=receiver->armed() ? receiver->completed_output() : scx2::State{};
+#if SC_CHAIR_DISCOVERY
+    if (!route.bound || route.generation!=upstream_generation || !same_network()) return;
+    // After (re)discovery require a new centered phone USB completion and
+    // the chair's own completed neutral USB ACK. Never replay an old drag.
+    if (fresh_completion && receiver->armed() && !state.axes[2] && !state.axes[3])
+        route.centered=true;
+    if (!route.centered || !chair_relay->ready()) {
+        if (state.axes[2] || state.axes[3]) route.centered=false;
+        state={};
+    }
+#else
+    (void)fresh_completion;
+#endif
+    chair_relay->source(state,receiver->armed(),upstream_generation,now());
 }
 void flush_chair_packet() {
+#if SC_CHAIR_DISCOVERY
+    if (!route.bound || !same_network()) return;
+#endif
     if(chair_socket && chair_relay) {
         if(auto packet=chair_relay->take_packet(now())) send_on(chair_socket,*packet,&chair_address,chair_port);
     }
 }
 void invalidate_chair_source() {
     if(chair_relay) { chair_relay->invalidate(now()); flush_chair_packet(); }
+#if SC_CHAIR_DISCOVERY
+    finder.cancel();
+    if (route.bound) {
+        chair_relay.emplace(random_token);
+        route.bound=route.live=route.centered=false;
+        chair_address={};
+    }
+#endif
 }
 void configure_chair_radio() {
     // Apply only after station mode is enabled. Power-save buffering can exceed
@@ -112,20 +175,92 @@ void configure_chair_radio() {
 void receive_chair_udp(void*,udp_pcb*,pbuf* p,const ip_addr_t* address,u16_t port) {
     if(!p) return;
     // lwIP may point address into p's storage; never retain that pointer after free.
+    if (!address) {pbuf_free(p);return;}
     const ip_addr_t source=*address;
-    if(!chair_radio_low_latency || !chair_relay || p->tot_len!=64 || port!=chair_port || !ip_addr_cmp(&source,&chair_address)) { pbuf_free(p); return; }
+    if (!chair_radio_low_latency || !chair_relay || port!=chair_port) { pbuf_free(p); return; }
+#if SC_CHAIR_DISCOVERY
+    if (!same_network() || !receiver || !receiver->armed() || route.generation!=upstream_generation) {
+        pbuf_free(p);return;
+    }
+    if (p->tot_len==scx2::discovery::Wire{}.size()) {
+        scx2::discovery::Wire bytes{};
+        const auto copied=pbuf_copy_partial(p,bytes.data(),bytes.size(),0);
+        pbuf_free(p);
+        if (!route.bound && copied==bytes.size())
+            finder.receive(bytes.data(),bytes.size(),lwip_ntohl(ip_addr_get_ip4_u32(&source)),port,now());
+        return;
+    }
+    if (!route.bound) { pbuf_free(p);return; }
+#endif
+    if(p->tot_len!=64 || !ip_addr_cmp(&source,&chair_address)) { pbuf_free(p); return; }
     std::array<std::uint8_t,64> bytes{}; pbuf_copy_partial(p,bytes.data(),bytes.size(),0); pbuf_free(p);
     if(auto packet=scx2::decode(bytes.data(),bytes.size())) chair_relay->receive(*packet,now());
 }
+#if SC_CHAIR_DISCOVERY
+bool resolve_chair() {
+    const auto time=now();
+    const auto local=local_address(), mask=local_mask();
+    if (local!=route.local || mask!=route.mask) route.recheck_until=0;
+    if (local!=route.local || mask!=route.mask || route.generation!=upstream_generation) {
+        invalidate_chair_source();
+        route.local=local; route.mask=mask; route.generation=upstream_generation;
+    }
+    if (!receiver || !receiver->armed() || !scx2::discovery::valid_host(local,mask)) {
+        if (route.bound) invalidate_chair_source();
+        else finder.cancel();
+        return false;
+    }
+    if (route.bound) {
+        if (chair_relay->ready()) route.live=true;
+        else if (route.live || time-route.bound_at>=1'250'000) invalidate_chair_source();
+        if (route.bound) return true;
+    }
+    if (const auto candidate=finder.finish(time)) {
+        ip_addr_set_ip4_u32(&chair_address,lwip_htonl(candidate));
+        route.bound=true;
+        route.bound_at=time;
+        route.hint=candidate;
+        return true;
+    }
+    if (route.recheck_until) {
+        const bool recent=time<route.recheck_until;
+        route.recheck_until=0;
+        if (recent) {
+            if (auto probe=finder.start(local,mask,route.hint,random_token(nullptr),time,true)) {
+                send_probe(*probe);
+                return false;
+            }
+        }
+    }
+    if (finder.due(time)) {
+        if (auto probe=finder.start(local,mask,route.hint,random_token(nullptr),time)) send_probe(*probe);
+    }
+    return false;
+}
+#endif
 void service_chair_relay() {
     if(!radio_on || !chair_radio_low_latency) { invalidate_chair_source(); return; }
-    sync_chair_source();
-    if(!chair_socket && now()>=next_chair_socket_attempt && ipaddr_aton(SC_CHAIR_RELAY_ADDRESS,&chair_address)) {
+    if(!chair_socket && now()>=next_chair_socket_attempt) {
         next_chair_socket_attempt=now()+250'000;
+#if !SC_CHAIR_DISCOVERY
+        if (!ipaddr_aton(SC_CHAIR_RELAY_ADDRESS,&chair_address)) return;
+#elif defined(SC_CHAIR_RELAY_ADDRESS)
+        ip_addr_t preferred{};
+        if (!route.hint && ipaddr_aton(SC_CHAIR_RELAY_ADDRESS,&preferred))
+            route.hint=lwip_ntohl(ip_addr_get_ip4_u32(&preferred));
+#endif
         chair_socket=udp_new_ip_type(IPADDR_TYPE_V4);
-        if(chair_socket && udp_bind(chair_socket,IP_ADDR_ANY,0)==ERR_OK) udp_recv(chair_socket,receive_chair_udp,nullptr);
-        else { if(chair_socket) udp_remove(chair_socket); chair_socket=nullptr; }
+        if(chair_socket && udp_bind(chair_socket,IP_ADDR_ANY,0)==ERR_OK) {
+#if SC_CHAIR_DISCOVERY && IP_SOF_BROADCAST
+            ip_set_option(chair_socket,SOF_BROADCAST);
+#endif
+            udp_recv(chair_socket,receive_chair_udp,nullptr);
+        } else { if(chair_socket) udp_remove(chair_socket); chair_socket=nullptr; }
     }
+#if SC_CHAIR_DISCOVERY
+    if (!chair_socket || !resolve_chair()) return;
+#endif
+    sync_chair_source();
     flush_chair_packet();
 }
 #endif
@@ -146,6 +281,13 @@ void receive_udp(void*,udp_pcb*,pbuf* p,const ip_addr_t* address,u16_t port) {
     if(receiver->active() && peer_known && (!ip_addr_cmp(&source,&peer) || port!=peer_port)) return;
     const bool was_active=receiver->active();
     auto reply=receiver->receive(*packet,time);
+#if SC_CHAIR_DISCOVERY
+    // iOS can send STOP and start a fresh session on a page change. Even
+    // after clean shutdown, only reuse the old address for a new challenge.
+    if (was_active && !receiver->active() && packet->kind==scx2::Kind::stop &&
+        route.bound && chair_relay && chair_relay->ready() && same_network())
+        route.recheck_until=time+1'500'000;
+#endif
     if(reply && reply->kind==scx2::Kind::ready && reply->hid_ready && !was_active) {
         ever_offered_session=true;
         ip_addr_copy(peer,source); peer_port=port; peer_known=true;
@@ -159,6 +301,9 @@ void receive_udp(void*,udp_pcb*,pbuf* p,const ip_addr_t* address,u16_t port) {
     if(reply) send(*reply,&source,port);
 }
 void change_usb_epoch() {
+#if SC_CHAIR_DISCOVERY
+    route.recheck_until=0;
+#endif
     ++usb_generation; submission.reset(); listener_start.reset();
     if(receiver) receiver->set_usb_available(false,now());
 #if SC_CHAIR_RELAY
@@ -223,6 +368,20 @@ void request_join() {
     (void)cyw43_arch_wifi_connect_async(SC_WIFI_SSID,SC_WIFI_PASSWORD,CYW43_AUTH_WPA2_AES_PSK);
     next_join=now()+20'000'000;
 }
+#if SC_APP_DISCOVERY
+bool advertising=false;
+std::uint64_t next_advertise=0;
+void service_app_discovery() {
+    auto* sta=&cyw43_state.netif[CYW43_ITF_STA];
+    if (advertising || !listener || now()<next_advertise || !netif_is_up(sta) ||
+        !netif_is_link_up(sta) || ip4_addr_isany_val(*netif_ip4_addr(sta)) ||
+        !can_start_or_join_radio()) return;
+    // IGMP enrollment can involve synchronous CYW43 calls. Keep it out of
+    // active sessions and reuse the guarded startup path with bounded retries.
+    run_radio_setup([sta] { advertising=sc_app_discovery_start(sta,SC_UDP_PORT); });
+    next_advertise=now()+5'000'000;
+}
+#endif
 void stop_radio() {
 #if SC_CHAIR_RELAY
     invalidate_chair_source();
@@ -231,6 +390,10 @@ void stop_radio() {
     chair_radio_low_latency=false;
 #endif
     if(listener) {udp_remove(listener);listener=nullptr;}
+#if SC_APP_DISCOVERY
+    if(advertising) sc_app_discovery_stop(&cyw43_state.netif[CYW43_ITF_STA]);
+    advertising=false; next_advertise=0;
+#endif
     if(radio_on) {cyw43_arch_deinit();radio_on=false;}
     peer_known=false;
 }
@@ -257,7 +420,7 @@ void complete_usb_report(const std::uint8_t* report,std::uint16_t length) {
         // even when this completion began just before its expiry boundary.
         receiver->poll(now());
 #if SC_CHAIR_RELAY
-        sync_chair_source();
+        sync_chair_source(reply && reply->kind==scx2::Kind::ack);
 #endif
         if(reply && reply->kind == scx2::Kind::ack && !receiver->armed()) return;
         reply_to_peer(reply);
@@ -334,6 +497,9 @@ int main() {
         if(listener_start.faulted() && radio_on) stop_radio();
         if(radio_on) {
             cyw43_arch_poll();
+#if SC_APP_DISCOVERY
+            service_app_discovery();
+#endif
             const auto time=now();
             if(listener && time>=next_join && can_start_or_join_radio() &&
                cyw43_tcpip_link_status(&cyw43_state,CYW43_ITF_STA)!=CYW43_LINK_UP) {

@@ -1,1 +1,1 @@
-cb16a235eb54ef4320daad5e07a6194edb7e680d728a87544d66e4962141e6ae  simplecontroller-pico-wifi-bridge-source.zip
+1c60081b0f372d95cd3e938610f13e0c0d15937848c66d7c6c38ad106c0e714e  simplecontroller-pico-wifi-bridge-source.zip

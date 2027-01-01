@@ -25,14 +25,31 @@ using hid_report_type_t = int;
 [[maybe_unused]] constexpr int SC_WIFI_COUNTRY=0, SC_UDP_PORT=42736, SC_XAC_RIGHT_PORT=0, CYW43_LINK_UP=3, CYW43_ITF_STA=0, CYW43_AUTH_WPA2_AES_PSK=0;
 constexpr char SC_WIFI_SSID[]="synthetic-host-test", SC_WIFI_PASSWORD[]="synthetic-host-test";
 #if SC_CHAIR_RELAY
+#if SC_CHAIR_DISCOVERY
+#define SC_CHAIR_MAC {2,0,1,2,3,4}
+struct TestStation { unsigned address=0xc000020a, mask=0xffffff00; bool up=true; };
+struct TestChip { TestStation netif[1]; } cyw43_state;
+#define netif_is_up(sta) ((sta)->up)
+#define netif_is_link_up(sta) ((sta)->up)
+#define netif_ip4_addr(sta) (&(sta)->address)
+#define netif_ip4_netmask(sta) (&(sta)->mask)
+#define ip4_addr_get_u32(addr) __builtin_bswap32(*(addr))
+#define ip_addr_get_ip4_u32(addr) ((addr)->address)
+#define ip_addr_set_ip4_u32(addr,v) ((addr)->address=(v))
+#define lwip_ntohl(v) __builtin_bswap32(v)
+#define lwip_htonl(v) __builtin_bswap32(v)
+#else
 constexpr char SC_CHAIR_RELAY_ADDRESS[]="192.0.2.20";
+#endif
 constexpr unsigned CYW43_NONE_PM=0;
 #endif
 struct rng_128_t {std::uint64_t r[2];};
 struct ip_addr_t {unsigned address=1;};
 const ip_addr_t* IP_ADDR_ANY=nullptr;
 struct udp_pcb { bool allocated=false; }; struct pbuf {u16_t tot_len=0; std::array<std::uint8_t,80> bytes{}; ip_addr_t alias_address{};};
+#if !SC_CHAIR_DISCOVERY
 int cyw43_state=0;
+#endif
 namespace fake {
     std::uint64_t time=0, last_feed=0; unsigned watchdog_ms=0, joins=0, checks=0, loop=0;
     bool mounted=true, busy=false, queued=false, disconnected=false, reboot=false, retired=false;
@@ -47,6 +64,11 @@ namespace fake {
     std::optional<scx2::Packet> response,offer;
 #if SC_CHAIR_RELAY
     std::vector<scx2::Packet> chair_packets;
+#if SC_CHAIR_DISCOVERY
+    std::vector<std::array<std::uint8_t,32>> probes;
+    std::vector<unsigned> destinations;
+    std::vector<unsigned> probe_destinations;
+#endif
     unsigned sockets=0;
     bool poison_address_on_free=false;
     unsigned last_app_reply_address=0;
@@ -94,9 +116,21 @@ void pbuf_free(pbuf* p){
 if(fake::poison_address_on_free){p->alias_address.address=0xbad;fake::poisoned_pbufs.push_back(p);return;}
 #endif
 delete p;}
-void pbuf_copy_partial(pbuf* p,void* b,u16_t n,u16_t){std::memcpy(b,p->bytes.data(),n);}
+u16_t pbuf_copy_partial(pbuf* p,void* b,u16_t n,u16_t){std::memcpy(b,p->bytes.data(),n);return n;}
 int udp_sendto(udp_pcb*,pbuf* p,const ip_addr_t* address,u16_t port){
 #if SC_CHAIR_RELAY
+#if SC_CHAIR_DISCOVERY
+if(port==42737) {
+    if (p->tot_len==32) {
+        std::array<std::uint8_t,32> wire{};
+        std::copy_n(p->bytes.begin(),32,wire.begin());
+        fake::probes.push_back(wire);
+        fake::probe_destinations.push_back(lwip_ntohl(address->address));
+        return ERR_OK;
+    }
+    fake::destinations.push_back(lwip_ntohl(address->address));
+}
+#endif
 if(port==42737){fake::chair_packets.push_back(scx2::decode(p->bytes.data(),p->tot_len).value());return ERR_OK;}
 fake::last_app_reply_address=address->address;
 #else
@@ -116,9 +150,9 @@ fake::station_enabled=true;
 #endif
 fake::advance(320'000);} void cyw43_arch_deinit(){}
 #if SC_CHAIR_RELAY
-int cyw43_wifi_pm(int*,unsigned mode){fake::check(fake::station_enabled,"power management set before station mode");fake::check(mode==CYW43_NONE_PM,"relay did not request no power save");++fake::power_calls;return fake::power_result;}
+int cyw43_wifi_pm(decltype(cyw43_state)*,unsigned mode){fake::check(fake::station_enabled,"power management set before station mode");fake::check(mode==CYW43_NONE_PM,"relay did not request no power save");++fake::power_calls;return fake::power_result;}
 #endif
-int cyw43_tcpip_link_status(int*,int){return 0;}
+int cyw43_tcpip_link_status(decltype(cyw43_state)*,int){return 0;}
 int cyw43_arch_wifi_connect_async(const char*,const char*,int); void cyw43_arch_poll(); void tight_loop_contents();
 #define main firmware_main
 #include "../firmware/main.cpp"

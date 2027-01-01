@@ -59,13 +59,18 @@ python3 bridge/firmware/build_private.py --sdk "$SC_DEPS/sdk" --tools "$SC_DEPS/
   --board pico_w --mode compile-only --trigger-output none --validate-only
 ```
 
-Remove `--validate-only` to build the USB-only candidate (format 2 plus the new format-4 full press/release LT/RT buttons). This image identifies as `SCX2 USB triggers 0.22`. Format 4 needs the matching app and X1→LT/X2→RT mappings in Xbox Accessories; it does not enable GPIO or analog pressure. Select `--trigger-output mcp4251` to cross-build the optional analog candidate. Compile-only images use placeholder network information and USB identity. Do not flash or distribute them.
+Remove `--validate-only` to build the USB-only candidate (format 2 plus the new format-4 full press/release LT/RT buttons). This image identifies as `SCX2 XAC USB 0.23` in the USB device list, including on firmware 0.25.1. Format 4 needs the matching app and X1→LT/X2→RT mappings in Xbox Accessories; it does not enable GPIO or analog pressure. Select `--trigger-output mcp4251` to cross-build the optional analog candidate. Compile-only images use placeholder network information and USB identity. Do not flash or distribute them.
 
-The optional `--chair-relay-address <IPv4>` flag adds forwarding of phone
-right-stick input to a compatible chair Pico on UDP42737. Omit it to retain the
-original behavior. It requires phone LEFT/chair RIGHT XAC USB ports and cannot
-be combined with XInput. See the [relay setup and fault behavior](../../docs/CHAIR_RIGHT_STICK_RELAY.md)
-before building either board. No app profiles or button mappings are rewritten.
+To let iPhone 1.0.18 (57) find this board, add `--app-discovery` to the build command in step 4 below. This advertises the phone bridge on Bonjour, even without a second Pico. Leave it off if you prefer to enter the current IPv4 address manually. Android 0.24.1-preview10 uses the manual address.
+
+To use the shared right stick, specify `--chair-mac <Wi-Fi MAC>` for automatic
+chair discovery. A matching chair build with discovery enabled is required.
+Use `--chair-relay-address <IPv4>` alone for a legacy fixed destination, or
+include it with the MAC as a fallback address for a discovery probe only.
+Omit both flags for a standalone phone Pico. The relay uses UDP 42737 with
+phone LEFT and chair RIGHT on the Adaptive Controller. It cannot be combined
+with XInput. See [relay setup](../../docs/CHAIR_RIGHT_STICK_RELAY.md).
+No app profiles or button mappings are rewritten.
 
 ## 3. Prepare one private USB-only image
 
@@ -90,6 +95,16 @@ before building either board. No app profiles or button mappings are rewritten.
    python3 bridge/firmware/build_private.py --sdk "$SC_DEPS/sdk" --tools "$SC_DEPS/tools" \
      --board pico_w --mode private --trigger-output none --config bridge/firmware/local_config.json
    ```
+
+   For one Pico with iPhone discovery, use the following private build command.
+
+   ```sh
+   python3 bridge/firmware/build_private.py --sdk "$SC_DEPS/sdk" --tools "$SC_DEPS/tools" \
+     --board pico_w --mode private --trigger-output none --app-discovery \
+     --config bridge/firmware/local_config.json
+   ```
+
+   For two boards, append `--chair-mac` and the chair Pico’s six colon-separated Wi-Fi MAC pairs. Follow the [two-board setup](../../docs/CHAIR_RIGHT_STICK_RELAY.md) before building.
 
 5. The command prints a new private build directory. Its `build/simplecontroller_bridge.uf2` is the file for the **Mac-first** BOOTSEL test. Check the redacted manifest reports `pico_w`, `rp2040`, `private` and `trigger_output: none`. Keep the UF2, ELF, private header and build log local. Return to the [USB setup steps](../../README.md#from-source-to-first-input).
 
